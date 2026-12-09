@@ -61,6 +61,11 @@ struct UsbAudioContext {
     int32_t transferBufferCapacity;
 
     int64_t framesWritten;
+    int64_t completedAudioBytes;
+    int64_t failedAudioPackets;
+    int64_t shortAudioPackets;
+    int64_t nonSilentAudioUrbs;
+    int lastAudioTransferError;
     bool interfaceClaimed;
 
     // ── Ring buffer ─────────────────────────────────────────────

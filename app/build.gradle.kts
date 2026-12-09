@@ -382,6 +382,7 @@ android {
         }
         debug {
             isDebuggable = true
+            applicationIdSuffix = ".usbdiagnostics"
         }
     }
 

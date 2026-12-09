@@ -234,6 +234,38 @@ static int submitRingUrb(UsbAudioContext *ctx, const int *pktSizes, int numPacke
     return 0;
 }
 
+static void recordAudioCompletion(UsbAudioContext *ctx, const usbdevfs_urb *urb) {
+    if (!ctx->running.load()) return;
+    if (urb->status != 0) ctx->lastAudioTransferError = urb->status;
+    const auto *payload = static_cast<const uint8_t *>(urb->buffer);
+    bool nonSilent = false;
+    for (int i = 0; i < urb->number_of_packets; ++i) {
+        const auto &packet = urb->iso_frame_desc[i];
+        if (packet.status != 0) {
+            ++ctx->failedAudioPackets;
+            ctx->lastAudioTransferError = static_cast<int>(packet.status);
+        } else {
+            const unsigned bytes = std::min(packet.actual_length, packet.length);
+            ctx->completedAudioBytes += bytes;
+            if (bytes < packet.length) ++ctx->shortAudioPackets;
+            if (!nonSilent) {
+                nonSilent = std::any_of(payload, payload + bytes,
+                                        [](uint8_t byte) { return byte != 0; });
+            }
+        }
+        payload += packet.length;
+    }
+    if (nonSilent) ++ctx->nonSilentAudioUrbs;
+}
+
+static void logAudioCompletions(const UsbAudioContext *ctx) {
+    LOGI("USB completions: bytes=%lld nonSilentUrbs=%lld failedPackets=%lld "
+         "shortPackets=%lld lastError=%d",
+         (long long)ctx->completedAudioBytes, (long long)ctx->nonSilentAudioUrbs,
+         (long long)ctx->failedAudioPackets, (long long)ctx->shortAudioPackets,
+         ctx->lastAudioTransferError);
+}
+
 /**
  * Reap the oldest submitted URB (at ring[reapIdx]).
  * ISO URBs with ISO_ASAP complete in FIFO order, so we always reap
@@ -262,7 +294,7 @@ static int reapOldestUrb(UsbAudioContext *ctx, int timeoutMs) {
                 c = nullptr;  // retry — we need an audio URB
                 continue;
             }
-            // Audio URB reaped successfully
+            recordAudioCompletion(ctx, c);
             ctx->reapIdx = (ctx->reapIdx + 1) % ctx->ringCapacity;
             ctx->urbsInFlight--;
             return 0;
@@ -418,6 +450,11 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioStart(
     if (!ctx || ctx->urbsInFlight > 0 || ctx->feedbackInFlight) return JNI_FALSE;
     ctx->running.store(true);
     ctx->framesWritten = 0;
+    ctx->completedAudioBytes = 0;
+    ctx->failedAudioPackets = 0;
+    ctx->shortAudioPackets = 0;
+    ctx->nonSilentAudioUrbs = 0;
+    ctx->lastAudioTransferError = 0;
     ctx->submitIdx = 0;
     ctx->reapIdx = 0;
     ctx->urbsInFlight = 0;
@@ -496,6 +533,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWrite(
         LOGI("Write: %lld frames (~%.0f sec) inflight=%d fpmf=%.4f (%.1f Hz)",
              (long long)ctx->framesWritten, (double)ctx->framesWritten/ctx->sampleRate,
              ctx->urbsInFlight, ctx->calibratedFpmf, ctx->calibratedFpmf * 8000.0);
+        logAudioCompletions(ctx);
     }
 }
 
@@ -524,6 +562,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativePump(
                 handleFeedbackCompletion(ctx);
                 continue;
             }
+            recordAudioCompletion(ctx, c);
             ctx->reapIdx = (ctx->reapIdx + 1) % ctx->ringCapacity;
             if (ctx->urbsInFlight > 0) {
                 ctx->urbsInFlight--;
@@ -884,6 +923,7 @@ Java_com_decent_usbaudio_UsbAudioStream_nativeUsbAudioWriteRaw(
         LOGI("WriteRaw: %lld frames (~%.0f sec) inflight=%d inputBits=%d fpmf=%.4f fb#%lld",
              (long long)ctx->framesWritten, (double)ctx->framesWritten/ctx->sampleRate,
              ctx->urbsInFlight, inputBitDepth, ctx->calibratedFpmf, (long long)g_feedbackCount);
+        logAudioCompletions(ctx);
     }
 }
 
